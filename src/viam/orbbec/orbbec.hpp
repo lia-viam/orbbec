@@ -12,7 +12,6 @@
 #include <viam/sdk/spatialmath/geometry.hpp>
 
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,8 +38,7 @@ class Orbbec final : public viam::sdk::Camera {
     std::shared_ptr<ModuleContext> ctx_;
     std::shared_ptr<Device> device_;
     std::string firmware_version_;
-    std::mutex serial_number_mu_;
-    std::string serial_number_;
+    const std::string serial_number_;
     std::optional<OrbbecModelConfig> model_config_;
     static std::unique_ptr<ObResourceConfig> configure(viam::sdk::Dependencies const& dependencies,
                                                        viam::sdk::ResourceConfig const& configuration);

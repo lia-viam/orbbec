@@ -1140,15 +1140,9 @@ Orbbec::~Orbbec() {
 }
 
 vsdk::ProtoStruct Orbbec::get_status() {
-    std::string serial_number;
-    {
-        const std::lock_guard<std::mutex> lock(serial_number_mu_);
-        serial_number = serial_number_;
-    }
-
     const bool started = device_->withLock([](Device::Locked& dev) { return dev.connected() && dev.ob()->started; });
 
-    return vsdk::ProtoStruct{{"serial_number", serial_number},
+    return vsdk::ProtoStruct{{"serial_number", serial_number_},
                              {"model", model_config_.has_value() ? model_config_->viam_model_suffix : std::string{}},
                              {"firmware_version", firmware_version_},
                              {"streaming", started}};
@@ -1158,28 +1152,19 @@ vsdk::Camera::properties Orbbec::get_properties() {
     try {
         VIAM_RESOURCE_LOG(debug) << "[get_properties] start";
 
-        std::string serial_number;
-        {
-            const std::lock_guard<std::mutex> lock(serial_number_mu_);
-            if (serial_number_.empty()) {
-                throw std::runtime_error("serial number is null");
-            }
-            serial_number = serial_number_;
-        }
-
         OBCameraIntrinsic intrinsic_props;
         OBCameraDistortion distortion_props;
         device_->withLock([&](Device::Locked& dev) {
             if (!dev.connected()) {
                 std::ostringstream buffer;
-                buffer << service_name << ": device with serial number " << serial_number << " is no longer connected";
+                buffer << service_name << ": device with serial number " << serial_number_ << " is no longer connected";
                 throw std::invalid_argument(buffer.str());
             }
 
             std::unique_ptr<ViamOBDevice>& my_dev = dev.ob();
             if (!my_dev->started) {
                 std::ostringstream buffer;
-                buffer << service_name << ": device with serial number " << serial_number << " is not started";
+                buffer << service_name << ": device with serial number " << serial_number_ << " is not started";
                 throw std::invalid_argument(buffer.str());
             }
             auto const camera_params = my_dev->pipe->getCameraParam();
