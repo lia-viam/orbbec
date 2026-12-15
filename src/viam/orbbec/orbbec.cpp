@@ -98,16 +98,6 @@ std::unordered_map<std::string, std::string>& serial_by_resource() {
     return devices;
 }
 
-std::mutex& devices_by_serial_mu() {
-    static std::mutex mu;
-    return mu;
-}
-
-std::unordered_map<std::string, std::unique_ptr<ViamOBDevice>>& devices_by_serial() {
-    static std::unordered_map<std::string, std::unique_ptr<ViamOBDevice>> devices;
-    return devices;
-}
-
 std::mutex& frame_set_by_serial_mu() {
     static std::mutex mu;
     return mu;
@@ -677,13 +667,37 @@ void storeFrameSet(Playback& playback, const std::string& serialNumber, const st
     frame_set_by_serial()[serialNumber] = frameSet;
 }
 
-auto frameCallback(const std::shared_ptr<Playback>& playback, const std::string& serialNumber) {
-    // The SDK calls this on its own thread, so an exception must not escape into it. The body is
-    // wrapped in try/catch. bugprone-exception-escape still flags the lambda because it counts the
-    // string copy in the [serialNumber] capture, which happens when the lambda is created, not called.
-    return [playback, serialNumber](const std::shared_ptr<ob::FrameSet>& frameSet) {  // NOLINT(bugprone-exception-escape)
+Device::Device(std::string serial, std::shared_ptr<Playback> playback) : serial_(std::move(serial)), playback_(std::move(playback)) {}
+
+const std::string& Device::serial() const {
+    return serial_;
+}
+
+bool Device::Locked::connected() const {
+    return device_.ob_ != nullptr;
+}
+
+std::unique_ptr<ViamOBDevice>& Device::Locked::ob() {
+    return device_.ob_;
+}
+
+void Device::Locked::attach(std::shared_ptr<ob::Device> dev) {
+    auto my_dev = std::make_unique<ViamOBDevice>();
+    my_dev->device = std::move(dev);
+    my_dev->serialNumber = device_.serial_;
+    device_.ob_ = std::move(my_dev);
+}
+
+void Device::Locked::detach() {
+    device_.ob_.reset();
+}
+
+std::function<void(std::shared_ptr<ob::FrameSet>)> Device::Locked::frameCallback() {
+    // The SDK calls this on its own thread, so an exception must not escape into it. Capturing the
+    // Device by pointer is safe because the Device owns the pipeline that holds the callback.
+    return [device = &device_](const std::shared_ptr<ob::FrameSet>& frameSet) {
         try {
-            storeFrameSet(*playback, serialNumber, frameSet);
+            storeFrameSet(*device->playback_, device->serial_, frameSet);
         } catch (const std::exception& e) {
             std::cerr << "frame callback failed: " << e.what() << "\n";
         } catch (...) {
@@ -734,17 +748,15 @@ void checkUsbConnectionSpeed(const std::unique_ptr<ViamOBDevice>& dev, const std
     }
 }
 
-void configureDevice(const Playback& playback, std::string serialNumber, OrbbecModelConfig const& modelConfig) {
+void Device::Locked::configure(const OrbbecModelConfig& modelConfig) {
+    const std::string& serialNumber = device_.serial_;
     VIAM_SDK_LOG(info) << "[configureDevice] Configuring device " << serialNumber;
-    std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-    auto search = devices_by_serial().find(serialNumber);
-    if (search == devices_by_serial().end()) {
+    std::unique_ptr<ViamOBDevice>& my_dev = device_.ob_;
+    if (my_dev == nullptr) {
         std::ostringstream buffer;
         buffer << service_name << ": unable to configure undetected device " << serialNumber;
         throw std::invalid_argument(buffer.str());
     }
-
-    std::unique_ptr<ViamOBDevice>& my_dev = search->second;
 
     checkUsbConnectionSpeed(my_dev, serialNumber);
 
@@ -844,7 +856,7 @@ void configureDevice(const Playback& playback, std::string serialNumber, OrbbecM
             }
         }
 
-        if (!playback.enabled() && colorProfile != nullptr && depthProfile != nullptr && colorProfile->getFps() == depthProfile->getFps()) {
+        if (!device_.playback_->enabled() && colorProfile != nullptr && depthProfile != nullptr && colorProfile->getFps() == depthProfile->getFps()) {
             // Set multi-device sync mode to standalone to avoid depth/color timestamp differences
             auto curConfig = my_dev->device->getMultiDeviceSyncConfig();
             // Update the configuration items of the configuration file, and keep the original configuration for other items
@@ -863,17 +875,17 @@ void configureDevice(const Playback& playback, std::string serialNumber, OrbbecM
     my_dev->config = std::move(config);
 }
 
-void startDevice(const std::shared_ptr<Playback>& playback, std::string serialNumber) {
+void Device::Locked::start() {
+    const std::string& serialNumber = device_.serial_;
     VIAM_SDK_LOG(info) << service_name << ": starting device " << serialNumber;
-    std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-    auto search = devices_by_serial().find(serialNumber);
-    if (search == devices_by_serial().end()) {
+    std::unique_ptr<ViamOBDevice>& my_dev = device_.ob_;
+    if (my_dev == nullptr) {
         std::ostringstream buffer;
         buffer << service_name << ": unable to start undetected device" << serialNumber;
         throw std::invalid_argument(buffer.str());
     }
 
-    std::shared_ptr<ob::DeviceInfo> deviceInfo = search->second->device->getDeviceInfo();
+    std::shared_ptr<ob::DeviceInfo> deviceInfo = my_dev->device->getDeviceInfo();
     if (deviceInfo == nullptr) {
         std::ostringstream buffer;
         buffer << service_name << ": unable to get device info for device " << serialNumber;
@@ -883,7 +895,6 @@ void startDevice(const std::shared_ptr<Playback>& playback, std::string serialNu
 
     VIAM_SDK_LOG(info) << "Device " << serialNumber << " is supported: " << deviceName;
 
-    std::unique_ptr<ViamOBDevice>& my_dev = search->second;
     if (my_dev->started) {
         std::ostringstream buffer;
         buffer << service_name << ": device " << serialNumber << " is already started";
@@ -891,43 +902,32 @@ void startDevice(const std::shared_ptr<Playback>& playback, std::string serialNu
     }
 
     // Start the pipeline with the configuration
-    my_dev->pipe->start(my_dev->config, frameCallback(playback, serialNumber));
+    my_dev->pipe->start(my_dev->config, frameCallback());
     my_dev->started = true;
     VIAM_SDK_LOG(info) << "Started pipeline for device " << serialNumber;
 }
 
-void stopDevice(std::string serialNumber, const std::string& resourceName) {
-    std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-
-    auto search = devices_by_serial().find(serialNumber);
-    if (search == devices_by_serial().end()) {
+void Device::Locked::stop() {
+    const std::string& serialNumber = device_.serial_;
+    std::unique_ptr<ViamOBDevice>& my_dev = device_.ob_;
+    if (my_dev == nullptr) {
         VIAM_SDK_LOG(error) << service_name << ": unable to stop undetected device " << serialNumber;
         return;
     }
 
-    std::unique_ptr<ViamOBDevice>& my_dev = search->second;
     if (!my_dev->started) {
-        VIAM_SDK_LOG(warn) << service_name << ": device " << serialNumber << " was not running, cleaning up resource mapping";
-        // Clean up the resource mapping even if device wasn't running
-        {
-            std::lock_guard<std::mutex> lock(serial_by_resource_mu());
-            serial_by_resource().erase(resourceName);
-        }
+        VIAM_SDK_LOG(warn) << service_name << ": device " << serialNumber << " was not running";
         return;
     }
 
-    // If stop fails, still mark the device stopped and clear its mapping below. Otherwise it stays
-    // marked as started, and every later startDevice for it fails with "already started".
+    // If stop fails, still mark the device stopped. Otherwise it stays marked as started, and
+    // every later start() for it fails with "already started".
     try {
         my_dev->pipe->stop();
     } catch (const ob::Error& e) {
         VIAM_SDK_LOG(error) << service_name << ": failed to stop pipeline for device " << serialNumber << ": " << e.what();
     }
     my_dev->started = false;
-    {
-        std::lock_guard<std::mutex> lock(serial_by_resource_mu());
-        serial_by_resource().erase(resourceName);
-    }
 }
 
 // HELPERS END
@@ -1107,6 +1107,12 @@ void applyExperimentalConfig(std::unique_ptr<ViamOBDevice>& my_dev, vsdk::ProtoS
     }
 }
 
+std::invalid_argument undetectedDeviceError(const std::string& serialNumber) {
+    std::ostringstream buffer;
+    buffer << service_name << ": unable to start undetected device" << serialNumber;
+    return std::invalid_argument(buffer.str());
+}
+
 Orbbec::Orbbec(const vsdk::Dependencies& deps, const vsdk::ResourceConfig& cfg, std::shared_ptr<ModuleContext> ctx)
     : Camera(cfg.name()), ctx_(std::move(ctx)), serial_number_(getSerialNumber(cfg)) {
     VIAM_RESOURCE_LOG(info) << "Orbbec constructor start " << serial_number_;
@@ -1117,39 +1123,27 @@ Orbbec::Orbbec(const vsdk::Dependencies& deps, const vsdk::ResourceConfig& cfg, 
         VIAM_RESOURCE_LOG(info) << "initial config_by_serial_: " << config_by_serial().at(serial_number_).to_string();
     }
 
-    {
-        std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-        auto search = devices_by_serial().find(serial_number_);
-        if (search == devices_by_serial().end()) {
-            std::ostringstream buffer;
-            buffer << service_name << ": unable to start undetected device" << serial_number_;
-            throw std::invalid_argument(buffer.str());
+    device_ = ctx_->devices().find(serial_number_);
+    if (device_ == nullptr) {
+        throw undetectedDeviceError(serial_number_);
+    }
+    device_->withLock([&](Device::Locked& dev) {
+        if (!dev.connected()) {
+            throw undetectedDeviceError(serial_number_);
         }
-        std::unique_ptr<ViamOBDevice>& my_dev = search->second;
-        applyExperimentalConfig(my_dev, cfg.attributes());
-    }
+        applyExperimentalConfig(dev.ob(), cfg.attributes());
 
-    {
-        std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-        auto search = devices_by_serial().find(serial_number_);
-        if (search != devices_by_serial().end()) {
-            firmware_version_ = search->second->device->getDeviceInfo()->firmwareVersion();
-
-            // Detect model and set model_config_
-            std::shared_ptr<ob::DeviceInfo> deviceInfo = search->second->device->getDeviceInfo();
-            model_config_ = OrbbecModelConfig::forDevice(deviceInfo->name());
-            if (model_config_.has_value()) {
-                VIAM_SDK_LOG(info) << "Detected model: " << model_config_->viam_model_suffix;
-            }
+        const std::shared_ptr<ob::DeviceInfo> deviceInfo = dev.ob()->device->getDeviceInfo();
+        firmware_version_ = deviceInfo->firmwareVersion();
+        model_config_ = OrbbecModelConfig::forDevice(deviceInfo->name());
+        if (!model_config_.has_value()) {
+            throw std::runtime_error("Failed to detect Orbbec model configuration");
         }
-    }
+        VIAM_SDK_LOG(info) << "Detected model: " << model_config_->viam_model_suffix;
 
-    if (!model_config_.has_value()) {
-        throw std::runtime_error("Failed to detect Orbbec model configuration");
-    }
-
-    configureDevice(*ctx_->playback(), serial_number_, model_config_.value());
-    startDevice(ctx_->playback(), serial_number_);
+        dev.configure(*model_config_);
+        dev.start();
+    });
     {
         std::lock_guard<std::mutex> lock(serial_by_resource_mu());
         serial_by_resource()[config->resource_name] = serial_number_;
@@ -1164,7 +1158,6 @@ Orbbec::Orbbec(const vsdk::Dependencies& deps, const vsdk::ResourceConfig& cfg, 
 Orbbec::~Orbbec() {
     try {
         VIAM_RESOURCE_LOG(info) << "Orbbec destructor start " << serial_number_;
-        std::string prev_serial_number;
         std::string prev_resource_name;
         {
             const std::lock_guard<std::mutex> lock(config_by_serial_mu());
@@ -1172,17 +1165,22 @@ Orbbec::~Orbbec() {
                 VIAM_RESOURCE_LOG(error) << "Orbbec destructor: device with serial number " << serial_number_
                                          << " is not in config_by_serial, skipping erase";
             } else {
-                prev_serial_number = it->second.serial_number;
                 prev_resource_name = it->second.resource_name;
                 config_by_serial().erase(it);
             }
         }
-        stopDevice(prev_serial_number, prev_resource_name);
+        device_->withLock([&](Device::Locked& dev) {
+            dev.stop();
+            if (dev.connected()) {
+                const std::lock_guard<std::mutex> lock(serial_by_resource_mu());
+                serial_by_resource().erase(prev_resource_name);
+            }
+        });
 
         // Drop any frame captured before this teardown. viam-server rebuilds the resource on a config
         // change, so leaving one here lets the replacement instance find a frame from the previous
         // configuration: the staleness check then reports "no recent frame: check connection" rather
-        // than the frames simply not having arrived yet (RSDK-11302). This has to run after stopDevice,
+        // than the frames simply not having arrived yet (RSDK-11302). This has to run after stop(),
         // which stops the pipeline, so that no further frames can land after the erase.
         {
             const std::lock_guard<std::mutex> lock(frame_set_by_serial_mu());
@@ -1204,14 +1202,7 @@ vsdk::ProtoStruct Orbbec::get_status() {
         serial_number = serial_number_;
     }
 
-    bool started = false;
-    {
-        const std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-        auto search = devices_by_serial().find(serial_number);
-        if (search != devices_by_serial().end()) {
-            started = search->second->started;
-        }
-    }
+    const bool started = device_->withLock([](Device::Locked& dev) { return dev.connected() && dev.ob()->started; });
 
     return vsdk::ProtoStruct{{"serial_number", serial_number},
                              {"model", model_config_.has_value() ? model_config_->viam_model_suffix : std::string{}},
@@ -1234,16 +1225,14 @@ vsdk::Camera::properties Orbbec::get_properties() {
 
         OBCameraIntrinsic intrinsic_props;
         OBCameraDistortion distortion_props;
-        {
-            const std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-            auto search = devices_by_serial().find(serial_number);
-            if (search == devices_by_serial().end()) {
+        device_->withLock([&](Device::Locked& dev) {
+            if (!dev.connected()) {
                 std::ostringstream buffer;
                 buffer << service_name << ": device with serial number " << serial_number << " is no longer connected";
                 throw std::invalid_argument(buffer.str());
             }
 
-            std::unique_ptr<ViamOBDevice>& my_dev = search->second;
+            std::unique_ptr<ViamOBDevice>& my_dev = dev.ob();
             if (!my_dev->started) {
                 std::ostringstream buffer;
                 buffer << service_name << ": device with serial number " << serial_number << " is not started";
@@ -1252,7 +1241,7 @@ vsdk::Camera::properties Orbbec::get_properties() {
             auto const camera_params = my_dev->pipe->getCameraParam();
             intrinsic_props = camera_params.rgbIntrinsic;
             distortion_props = camera_params.rgbDistortion;
-        }
+        });
 
         vsdk::Camera::properties p{};
         p.supports_pcd = true;
@@ -1335,16 +1324,14 @@ vsdk::Camera::image_collection Orbbec::get_images(std::vector<std::string> filte
             auto search = frame_set_by_serial().find(serial_number);
             if (search == frame_set_by_serial().end()) {
                 std::string errorMsg = "no frame yet";
-                {
-                    std::lock_guard<std::mutex> devLock(devices_by_serial_mu());
-                    auto devSearch = devices_by_serial().find(serial_number);
-                    if (devSearch != devices_by_serial().end()) {
-                        std::string usbWarning = buildUsbSpeedWarning(devSearch->second->device->getDeviceInfo());
+                device_->withLock([&](Device::Locked& dev) {
+                    if (dev.connected()) {
+                        std::string usbWarning = buildUsbSpeedWarning(dev.ob()->device->getDeviceInfo());
                         if (!usbWarning.empty()) {
                             errorMsg += ": " + usbWarning;
                         }
                     }
-                }
+                });
                 throw std::runtime_error(errorMsg);
             }
             fs = search->second;
@@ -1418,26 +1405,18 @@ vsdk::Camera::image_collection Orbbec::get_images(std::vector<std::string> filte
                                      << "color: " << colorTSUs << " depth: " << depthTSUs << ", diff: " << timeDiff << "us";
 
             // Throttled info-level logging
-            uint64_t lastTimestampLogTime = 0;
-            {
-                std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-                auto search = devices_by_serial().find(serial_number);
-                if (search != devices_by_serial().end()) {
-                    lastTimestampLogTime = search->second->lastTimestampLogTime;
-                }
-            }
+            const uint64_t lastTimestampLogTime =
+                device_->withLock([](Device::Locked& dev) { return dev.connected() ? dev.ob()->lastTimestampLogTime : 0; });
             uint64_t nowUs =
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             if (nowUs - lastTimestampLogTime > timestampWarningLogIntervalUs) {
                 VIAM_RESOURCE_LOG(warn) << "color and depth timestamps differ by " << timeDiff << "us, using older timestamp. "
                                         << "(This warning throttled to once per 60s; see debug for all occurrences)";
-                {
-                    std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-                    auto search = devices_by_serial().find(serial_number);
-                    if (search != devices_by_serial().end()) {
-                        search->second->lastTimestampLogTime = nowUs;
+                device_->withLock([nowUs](Device::Locked& dev) {
+                    if (dev.connected()) {
+                        dev.ob()->lastTimestampLogTime = nowUs;
                     }
-                }
+                });
             }
             // use the older of the two timestamps
             timestampUs = (colorTSUs > depthTSUs) ? depthTSUs : colorTSUs;
@@ -1469,16 +1448,14 @@ vsdk::ProtoStruct Orbbec::do_command(const vsdk::ProtoStruct& command) {
             const std::lock_guard<std::mutex> lock(serial_number_mu_);
             serial_number = serial_number_;
         }
-        {
-            // note: under lock for the entire firmware update to ensure device can't be destructed.
-            const std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-            auto search = devices_by_serial().find(serial_number);
-            if (search == devices_by_serial().end()) {
+        // note: under lock for the entire firmware update to ensure device can't be destructed.
+        auto response = device_->withLock([&](Device::Locked& locked) -> std::optional<vsdk::ProtoStruct> {
+            if (!locked.connected()) {
                 VIAM_RESOURCE_LOG(error) << "[do_command] device is not connected";
                 return vsdk::ProtoStruct{{"error", std::string("device is not connected")}};
             }
 
-            std::unique_ptr<ViamOBDevice>& dev = search->second;
+            std::unique_ptr<ViamOBDevice>& dev = locked.ob();
             for (auto const& [key, value] : command) {
                 if (key == firmware_key) {
                     VIAM_RESOURCE_LOG(info) << "Received firmware update command";
@@ -1512,7 +1489,7 @@ vsdk::ProtoStruct Orbbec::do_command(const vsdk::ProtoStruct& command) {
                         buffer << "firmware update failed: " << e.what();
                         VIAM_RESOURCE_LOG(error) << buffer.str();
                         resp.emplace(firmware_key, buffer.str());
-                        dev->pipe->start(dev->config, frameCallback(ctx_->playback(), serial_number));
+                        dev->pipe->start(dev->config, locked.frameCallback());
                         dev->started = true;
                     }
 // macOS has a bug where the device changed callback is not called on reboot, so user must manually reboot the device
@@ -1529,7 +1506,7 @@ vsdk::ProtoStruct Orbbec::do_command(const vsdk::ProtoStruct& command) {
                         return vsdk::ProtoStruct{{"error", "expected bool"}};
                     }
                     dev->dumpPCLFiles = value.get_unchecked<bool>();
-                    return {{"dump_pcl_files", dev->dumpPCLFiles}};
+                    return vsdk::ProtoStruct{{"dump_pcl_files", dev->dumpPCLFiles}};
                 } else if (key == "apply_post_process_depth_filters") {
                     return device_control::applyPostProcessDepthFilters(dev, value, key);
                 } else if (key == "get_recommended_post_process_depth_filters") {
@@ -1569,7 +1546,12 @@ vsdk::ProtoStruct Orbbec::do_command(const vsdk::ProtoStruct& command) {
                     return vsdk::ProtoStruct{{"error", "unknown command: " + key}};
                 }
             }
-        }  // unlock devices_by_serial_mu_
+            return std::nullopt;
+        });
+        if (response.has_value()) {
+            return *response;
+        }
+        // get_properties takes the device lock itself, so it has to run after withLock returns.
         if (call_get_properties) {
             VIAM_RESOURCE_LOG(info) << "[do_command] calling get_properties";
             auto const props = get_properties();
@@ -1644,31 +1626,30 @@ vsdk::Camera::point_cloud Orbbec::get_point_cloud(std::string mime_type, const v
             throw std::runtime_error("[get_point_cloud] depth data is null");
         }
 
-        // NOTE: UNDER LOCK
-        std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-        auto search = devices_by_serial().find(serial_number);
-        if (search == devices_by_serial().end()) {
-            throw std::invalid_argument("device is not connected");
-        }
-
-        std::unique_ptr<ViamOBDevice>& my_dev = search->second;
-        if (!my_dev->started) {
-            throw std::invalid_argument("device is not started");
-        }
-
-        // If we have any post process depth filters configured, apply them now
-        if (my_dev->applyEnabledPostProcessDepthFilters && my_dev->postProcessDepthFilters.size() > 0) {
-            for (auto& filter : my_dev->postProcessDepthFilters) {
-                depth = filter->process(depth);
+        bool dumpPCLFiles = false;
+        const std::vector<unsigned char> data = device_->withLock([&](Device::Locked& dev) {
+            if (!dev.connected()) {
+                throw std::invalid_argument("device is not connected");
             }
-            fs->pushFrame(depth);
-        }
 
-        std::vector<unsigned char> data;
-        data = RGBPointsToPCD(my_dev->pointCloudFilter->process(my_dev->align->process(fs)), scale * mmToMeterMultiple);
+            std::unique_ptr<ViamOBDevice>& my_dev = dev.ob();
+            if (!my_dev->started) {
+                throw std::invalid_argument("device is not started");
+            }
 
-        // Write PCD to file if dumpPCLFiles is set
-        if (my_dev->dumpPCLFiles) {
+            // If we have any post process depth filters configured, apply them now
+            if (my_dev->applyEnabledPostProcessDepthFilters && my_dev->postProcessDepthFilters.size() > 0) {
+                for (auto& filter : my_dev->postProcessDepthFilters) {
+                    depth = filter->process(depth);
+                }
+                fs->pushFrame(depth);
+            }
+
+            dumpPCLFiles = my_dev->dumpPCLFiles;
+            return RGBPointsToPCD(my_dev->pointCloudFilter->process(my_dev->align->process(fs)), scale * mmToMeterMultiple);
+        });
+
+        if (dumpPCLFiles) {
             auto timestamp = getNowUs();
             // Get the path stored in the environment variable VIAM_MODULE_DATA
             // If the environment variable is not set, use the current working directory
@@ -1749,7 +1730,15 @@ std::unique_ptr<orbbec::ObResourceConfig> Orbbec::configure(vsdk::Dependencies c
 // RESOURCE END
 
 // ORBBEC SDK DEVICE REGISTRY START
-void registerDevice(std::string serialNumber, std::shared_ptr<ob::Device> dev) {
+DeviceRegistry::DeviceRegistry(std::shared_ptr<Playback> playback) : playback_(std::move(playback)) {}
+
+std::shared_ptr<Device> DeviceRegistry::find(const std::string& serial) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    auto search = by_serial_.find(serial);
+    return search == by_serial_.end() ? nullptr : search->second;
+}
+
+std::shared_ptr<Device> DeviceRegistry::attach(const std::string& serialNumber, std::shared_ptr<ob::Device> dev) {
     VIAM_SDK_LOG(info) << "[registerDevice] Registering device " << serialNumber;
 
 #ifdef _WIN32
@@ -1761,19 +1750,21 @@ void registerDevice(std::string serialNumber, std::shared_ptr<ob::Device> dev) {
     }
 #endif
 
+    std::shared_ptr<Device> device;
     {
-        std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-        std::unique_ptr<ViamOBDevice> my_dev = std::make_unique<ViamOBDevice>();
-        my_dev->device = std::move(dev);
-        my_dev->serialNumber = serialNumber;
-        devices_by_serial()[serialNumber] = std::move(my_dev);
-        VIAM_SDK_LOG(info) << "[registerDevice] Successfully registered device " << serialNumber;
+        const std::lock_guard<std::mutex> lock(mu_);
+        std::shared_ptr<Device>& entry = by_serial_[serialNumber];
+        if (entry == nullptr) {
+            entry = std::make_shared<Device>(serialNumber, playback_);
+        }
+        device = entry;
     }
+    device->withLock([&](Device::Locked& locked) { locked.attach(std::move(dev)); });
+    VIAM_SDK_LOG(info) << "[registerDevice] Successfully registered device " << serialNumber;
+    return device;
 }
 
-void deviceChangedCallback(const std::shared_ptr<Playback>& playback,
-                           const std::shared_ptr<ob::DeviceList>& removedList,
-                           const std::shared_ptr<ob::DeviceList>& addedList) {
+void DeviceRegistry::onDeviceChanged(const std::shared_ptr<ob::DeviceList>& removedList, const std::shared_ptr<ob::DeviceList>& addedList) {
     try {
         uint32_t devCount = removedList->getCount();
         printDeviceList(removedList);
@@ -1781,16 +1772,13 @@ void deviceChangedCallback(const std::shared_ptr<Playback>& playback,
             if (i == 0) {
                 VIAM_SDK_LOG(info) << " Devices Removed:\n";
             }
-            std::lock_guard<std::mutex> lock(devices_by_serial_mu());
             std::string serial_number = removedList->serialNumber(i);
-            auto search = devices_by_serial().find(serial_number);
-            if (search == devices_by_serial().end()) {
-                std::cerr << serial_number
-                          << "was in removedList of device change callback but not "
-                             "in devices_by_serial\n";
+            const std::shared_ptr<Device> device = find(serial_number);
+            if (device == nullptr) {
+                std::cerr << serial_number << "was in removedList of device change callback but was never registered\n";
                 continue;
             }
-            devices_by_serial().erase(search);
+            device->withLock([](Device::Locked& locked) { locked.detach(); });
         }
 
         devCount = addedList->getCount();
@@ -1801,7 +1789,7 @@ void deviceChangedCallback(const std::shared_ptr<Playback>& playback,
             std::shared_ptr<ob::Device> dev = addedList->getDevice(i);
             std::shared_ptr<ob::DeviceInfo> info = dev->getDeviceInfo();
             printDeviceInfo(info);
-            registerDevice(info->getSerialNumber(), dev);
+            const std::shared_ptr<Device> device = attach(info->getSerialNumber(), dev);
             {
                 std::lock_guard<std::mutex> lock(serial_by_resource_mu());
                 for (auto& [resource_name, serial_number] : serial_by_resource()) {
@@ -1812,8 +1800,10 @@ void deviceChangedCallback(const std::shared_ptr<Playback>& playback,
                             VIAM_SDK_LOG(error) << "Failed to determine model configuration for device " << serial_number;
                             continue;
                         }
-                        configureDevice(*playback, serial_number, modelConfig.value());
-                        startDevice(playback, serial_number);
+                        device->withLock([&](Device::Locked& locked) {
+                            locked.configure(modelConfig.value());
+                            locked.start();
+                        });
                         serial_by_resource()[resource_name] = serial_number;
                     }
                 }
@@ -1867,7 +1857,8 @@ void Playback::stopLoop() {
     device_.reset();
 }
 
-ModuleContext::ModuleContext(std::shared_ptr<ob::Context> ob) : ob_(std::move(ob)), playback_(std::make_shared<Playback>()) {}
+ModuleContext::ModuleContext(std::shared_ptr<ob::Context> ob)
+    : ob_(std::move(ob)), playback_(std::make_shared<Playback>()), devices_(std::make_shared<DeviceRegistry>(playback_)) {}
 
 ModuleContext::~ModuleContext() {
     playback_->stopLoop();
@@ -1881,25 +1872,29 @@ const std::shared_ptr<Playback>& ModuleContext::playback() const {
     return playback_;
 }
 
+DeviceRegistry& ModuleContext::devices() {
+    return *devices_;
+}
+
 namespace {
 
-void servePlayback(const std::shared_ptr<Playback>& playback, const std::string& bagPath) {
-    const std::shared_ptr<ob::PlaybackDevice> device = playback->open(bagPath);
-    const std::string serialNumber = device->getDeviceInfo()->getSerialNumber();
-    registerDevice(serialNumber, device);
-    // Weak, because the loop thread is owned by the Playback it would otherwise keep alive.
-    playback->startLoop([weakPlayback = std::weak_ptr<Playback>(playback), serialNumber] {
-        const std::shared_ptr<Playback> playback = weakPlayback.lock();
-        if (playback == nullptr) {
+void servePlayback(Playback& playback, DeviceRegistry& devices, const std::string& bagPath) {
+    const std::shared_ptr<ob::PlaybackDevice> recording = playback.open(bagPath);
+    const std::string serialNumber = recording->getDeviceInfo()->getSerialNumber();
+    const std::shared_ptr<Device> device = devices.attach(serialNumber, recording);
+    // Weak, because the Device holds the Playback that owns this loop.
+    playback.startLoop([weakDevice = std::weak_ptr<Device>(device)] {
+        const std::shared_ptr<Device> device = weakDevice.lock();
+        if (device == nullptr) {
             return;
         }
-        std::lock_guard<std::mutex> lock(devices_by_serial_mu());
-        auto search = devices_by_serial().find(serialNumber);
-        if (search == devices_by_serial().end() || !search->second->started) {
-            return;
-        }
-        search->second->pipe->stop();
-        search->second->pipe->start(search->second->config, frameCallback(playback, serialNumber));
+        device->withLock([](Device::Locked& locked) {
+            if (!locked.connected() || !locked.ob()->started) {
+                return;
+            }
+            locked.ob()->pipe->stop();
+            locked.ob()->pipe->start(locked.ob()->config, locked.frameCallback());
+        });
     });
     VIAM_SDK_LOG(warn) << "[playback] VIAM_ORBBEC_PLAYBACK_BAG is set: serving recording " << bagPath << " as device " << serialNumber;
 }
@@ -1910,17 +1905,21 @@ void ModuleContext::start() {
     // With a recording, skip camera discovery so a connected camera can't replace it.
     if (const char* bagPath = std::getenv("VIAM_ORBBEC_PLAYBACK_BAG"); bagPath != nullptr && *bagPath != '\0') {
         try {
-            servePlayback(playback_, bagPath);
+            servePlayback(*playback_, *devices_, bagPath);
         } catch (ob::Error& e) {
             VIAM_SDK_LOG(error) << "[playback] failed to open recording " << bagPath << ": " << e.what();
         }
         return;
     }
 
-    ob_->setDeviceChangedCallback(
-        [playback = playback_](const std::shared_ptr<ob::DeviceList>& removedList, const std::shared_ptr<ob::DeviceList>& addedList) {
-            deviceChangedCallback(playback, removedList, addedList);
-        });
+    // Weak, because the ob::Context holding this callback is shared with the discovery service and
+    // can outlive the registry.
+    ob_->setDeviceChangedCallback([weakDevices = std::weak_ptr<DeviceRegistry>(devices_)](
+                                      const std::shared_ptr<ob::DeviceList>& removedList, const std::shared_ptr<ob::DeviceList>& addedList) {
+        if (const std::shared_ptr<DeviceRegistry> devices = weakDevices.lock()) {
+            devices->onDeviceChanged(removedList, addedList);
+        }
+    });
 
     // Enable network device enumeration for Ethernet cameras (like Gemini 335Le)
     try {
@@ -1964,7 +1963,7 @@ void ModuleContext::start() {
                 if (!serialNumber.empty()) {
                     try {
                         std::shared_ptr<ob::Device> dev = devList->getDevice(i);
-                        registerDevice(serialNumber, dev);
+                        devices_->attach(serialNumber, dev);
                         VIAM_SDK_LOG(info) << "Successfully registered device " << serialNumber;
                     } catch (ob::Error& devError) {
                         VIAM_SDK_LOG(warn) << "Failed to create device for " << serialNumber << ": " << devError.what();

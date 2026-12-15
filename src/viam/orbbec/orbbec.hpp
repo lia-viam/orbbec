@@ -37,6 +37,7 @@ class Orbbec final : public viam::sdk::Camera {
 
    private:
     std::shared_ptr<ModuleContext> ctx_;
+    std::shared_ptr<Device> device_;
     std::string firmware_version_;
     std::mutex serial_number_mu_;
     std::string serial_number_;

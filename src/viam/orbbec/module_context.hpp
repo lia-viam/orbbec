@@ -1,15 +1,21 @@
 #pragma once
 
+#include <viam/orbbec/device.hpp>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace ob {
 
 class Context;
+class Device;
+class DeviceList;
 class Frame;
 class PlaybackDevice;
 
@@ -54,6 +60,27 @@ class Playback {
     std::thread loop_thread_;
 };
 
+/// Every camera the SDK has reported since the module started, by serial number.
+class DeviceRegistry {
+   public:
+    explicit DeviceRegistry(std::shared_ptr<Playback> playback);
+
+    /// Returns null if no camera with this serial number has been seen.
+    std::shared_ptr<Device> find(const std::string& serial);
+
+    /// Records dev as the camera now attached under serial. Its pipeline is not started.
+    std::shared_ptr<Device> attach(const std::string& serial, std::shared_ptr<ob::Device> dev);
+
+    /// Handles a plug or unplug event from the SDK. A camera that comes back while a resource
+    /// is configured for it is started again.
+    void onDeviceChanged(const std::shared_ptr<ob::DeviceList>& removedList, const std::shared_ptr<ob::DeviceList>& addedList);
+
+   private:
+    const std::shared_ptr<Playback> playback_;
+    std::mutex mu_;
+    std::unordered_map<std::string, std::shared_ptr<Device>> by_serial_;
+};
+
 /// The state shared by the module's camera resources and the Orbbec SDK's callbacks. Create one
 /// at the top of main, call start(), and hand it to each camera resource.
 class ModuleContext {
@@ -69,10 +96,12 @@ class ModuleContext {
 
     const std::shared_ptr<ob::Context>& ob() const;
     const std::shared_ptr<Playback>& playback() const;
+    DeviceRegistry& devices();
 
    private:
     std::shared_ptr<ob::Context> ob_;
     std::shared_ptr<Playback> playback_;
+    std::shared_ptr<DeviceRegistry> devices_;
 };
 
 }  // namespace orbbec
