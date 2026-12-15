@@ -2,11 +2,13 @@
 
 #include <viam/orbbec/model_config.hpp>
 #include <viam/orbbec/ob_device.hpp>
+#include <viam/orbbec/resource_config.hpp>
 
 #include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -46,14 +48,18 @@ class Device {
 
         std::unique_ptr<ViamOBDevice>& ob();
 
+        /// What the camera resource configured for this serial number asked for. Empty when there
+        /// is no such resource. While it is set, the camera is started again whenever it is plugged in.
+        std::optional<ObResourceConfig>& resourceConfig();
+
         /// Replaces the SDK state with a fresh one for dev, as after a plug event. The pipeline
         /// is not configured or started.
         void attach(std::shared_ptr<ob::Device> dev);
 
         void detach();
 
-        /// Builds the pipeline and picks the stream profiles. Throws if none fit.
-        void configure(const OrbbecModelConfig& modelConfig);
+        /// Builds the pipeline and picks stream profiles that fit resourceConfig. Throws if none do.
+        void configure(const OrbbecModelConfig& modelConfig, const ObResourceConfig& resourceConfig);
 
         /// Starts streaming. Throws if the camera is already streaming.
         void start();
@@ -105,6 +111,7 @@ class Device {
     std::shared_ptr<ob::FrameSet> latest_frame_;
     std::mutex mu_;
     std::atomic<std::thread::id> owner_{};
+    std::optional<ObResourceConfig> resource_config_;
     // Declared last so that it is destroyed first. Destroying it stops the pipeline, and until
     // then the SDK may still call frameCallback, which uses the members above.
     std::unique_ptr<ViamOBDevice> ob_;

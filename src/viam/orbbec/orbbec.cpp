@@ -81,42 +81,14 @@ struct PointXYZRGB {
 };
 // STRUCTS END
 
-// GLOBALS BEGIN
-// Using the "Construct on First Use Idiom" to prevent the static deinitialization order fiasco.
-// See https://isocpp.org/wiki/faq/ctors#static-init-order
-//
-// These functions wrap the static objects, ensuring they are constructed only when first accessed
-// and correctly destructed to prevent the non-deterministic deinitialization such as the one that caused:
-// https://viam.atlassian.net/browse/RSDK-11170
-std::mutex& serial_by_resource_mu() {
-    static std::mutex mu;
-    return mu;
-}
-
-std::unordered_map<std::string, std::string>& serial_by_resource() {
-    static std::unordered_map<std::string, std::string> devices;
-    return devices;
-}
-
-std::mutex& config_by_serial_mu() {
-    static std::mutex mu;
-    return mu;
-}
-
-std::unordered_map<std::string, ObResourceConfig>& config_by_serial() {
-    static std::unordered_map<std::string, ObResourceConfig> config;
-    return config;
-}
-// GLOBALS END
-
 // HELPERS BEGIN
-std::optional<DeviceFormat> configuredDeviceFormat(std::string const& serial_number) {
-    std::lock_guard<std::mutex> lock(config_by_serial_mu());
-    auto search = config_by_serial().find(serial_number);
-    if (search == config_by_serial().end()) {
-        throw std::runtime_error("device with serial number " + serial_number + " is not in config_by_serial");
-    }
-    return search->second.device_format;
+std::optional<DeviceFormat> configuredDeviceFormat(Device& device) {
+    return device.withLock([&](Device::Locked& dev) {
+        if (!dev.resourceConfig().has_value()) {
+            throw std::runtime_error("device with serial number " + device.serial() + " has no resource configured");
+        }
+        return dev.resourceConfig()->device_format;
+    });
 }
 
 // Parses a "major.minor.patch" version string into its three numbers. Any trailing text, as in a
@@ -681,6 +653,10 @@ std::unique_ptr<ViamOBDevice>& Device::Locked::ob() {
     return device_.ob_;
 }
 
+std::optional<ObResourceConfig>& Device::Locked::resourceConfig() {
+    return device_.resource_config_;
+}
+
 void Device::Locked::attach(std::shared_ptr<ob::Device> dev) {
     auto my_dev = std::make_unique<ViamOBDevice>();
     my_dev->device = std::move(dev);
@@ -748,7 +724,7 @@ void checkUsbConnectionSpeed(const std::unique_ptr<ViamOBDevice>& dev, const std
     }
 }
 
-void Device::Locked::configure(const OrbbecModelConfig& modelConfig) {
+void Device::Locked::configure(const OrbbecModelConfig& modelConfig, const ObResourceConfig& resourceConfig) {
     const std::string& serialNumber = device_.serial_;
     VIAM_SDK_LOG(info) << "[configureDevice] Configuring device " << serialNumber;
     std::unique_ptr<ViamOBDevice>& my_dev = device_.ob_;
@@ -790,20 +766,11 @@ void Device::Locked::configure(const OrbbecModelConfig& modelConfig) {
     }
 
     // Get user-specified resolution/format if any
-    std::optional<DeviceResolution> resolution_opt;
-    std::optional<DeviceFormat> format_opt;
-    {
-        std::lock_guard<std::mutex> configLock(config_by_serial_mu());
-        if (auto const it = config_by_serial().find(serialNumber); it != config_by_serial().end()) {
-            resolution_opt = it->second.device_resolution;
-            format_opt = it->second.device_format;
-            VIAM_SDK_LOG(info) << "[configureDevice] Resolution from config: "
-                               << (resolution_opt.has_value() ? resolution_opt->to_string() : "not specified, Format from config: ")
-                               << (format_opt.has_value() ? format_opt->to_string() : "not specified");
-        } else {
-            VIAM_SDK_LOG(info) << "[configureDevice] No custom config for " << serialNumber << ", using defaults";
-        }
-    }
+    std::optional<DeviceResolution> resolution_opt = resourceConfig.device_resolution;
+    std::optional<DeviceFormat> format_opt = resourceConfig.device_format;
+    VIAM_SDK_LOG(info) << "[configureDevice] Resolution from config: "
+                       << (resolution_opt.has_value() ? resolution_opt->to_string() : "not specified, Format from config: ")
+                       << (format_opt.has_value() ? format_opt->to_string() : "not specified");
 
     // Create the pipeline config (with user settings if provided, otherwise defaults)
     // Lets try hardware depth-to-color alignment first, if it fails, try software alignment
@@ -856,7 +823,8 @@ void Device::Locked::configure(const OrbbecModelConfig& modelConfig) {
             }
         }
 
-        if (!device_.playback_->enabled() && colorProfile != nullptr && depthProfile != nullptr && colorProfile->getFps() == depthProfile->getFps()) {
+        if (!device_.playback_->enabled() && colorProfile != nullptr && depthProfile != nullptr &&
+            colorProfile->getFps() == depthProfile->getFps()) {
             // Set multi-device sync mode to standalone to avoid depth/color timestamp differences
             auto curConfig = my_dev->device->getMultiDeviceSyncConfig();
             // Update the configuration items of the configuration file, and keep the original configuration for other items
@@ -1117,11 +1085,7 @@ Orbbec::Orbbec(const vsdk::Dependencies& deps, const vsdk::ResourceConfig& cfg, 
     : Camera(cfg.name()), ctx_(std::move(ctx)), serial_number_(getSerialNumber(cfg)) {
     VIAM_RESOURCE_LOG(info) << "Orbbec constructor start " << serial_number_;
     auto config = configure(deps, cfg);
-    {
-        std::lock_guard<std::mutex> lock(config_by_serial_mu());
-        config_by_serial().insert_or_assign(serial_number_, *config);
-        VIAM_RESOURCE_LOG(info) << "initial config_by_serial_: " << config_by_serial().at(serial_number_).to_string();
-    }
+    VIAM_RESOURCE_LOG(info) << "initial resource config: " << config->to_string();
 
     device_ = ctx_->devices().find(serial_number_);
     if (device_ == nullptr) {
@@ -1141,40 +1105,23 @@ Orbbec::Orbbec(const vsdk::Dependencies& deps, const vsdk::ResourceConfig& cfg, 
         }
         VIAM_SDK_LOG(info) << "Detected model: " << model_config_->viam_model_suffix;
 
-        dev.configure(*model_config_);
+        dev.configure(*model_config_, *config);
         dev.start();
+        dev.resourceConfig() = *config;
     });
-    {
-        std::lock_guard<std::mutex> lock(serial_by_resource_mu());
-        serial_by_resource()[config->resource_name] = serial_number_;
-    }
 
     VIAM_RESOURCE_LOG(info) << "Orbbec constructor end " << serial_number_;
 }
 
-// A destructor must not throw: an exception leaving it terminates the process. stopDevice calls into
+// A destructor must not throw: an exception leaving it terminates the process. The body calls into
 // the Orbbec SDK, which throws ob::Error, so the body is wrapped and failures are reported instead.
 // (Not a function-try-block: a destructor's function-try-block rethrows at the end of its handler.)
 Orbbec::~Orbbec() {
     try {
         VIAM_RESOURCE_LOG(info) << "Orbbec destructor start " << serial_number_;
-        std::string prev_resource_name;
-        {
-            const std::lock_guard<std::mutex> lock(config_by_serial_mu());
-            if (auto const it = config_by_serial().find(serial_number_); it == config_by_serial().end()) {
-                VIAM_RESOURCE_LOG(error) << "Orbbec destructor: device with serial number " << serial_number_
-                                         << " is not in config_by_serial, skipping erase";
-            } else {
-                prev_resource_name = it->second.resource_name;
-                config_by_serial().erase(it);
-            }
-        }
-        device_->withLock([&](Device::Locked& dev) {
+        device_->withLock([](Device::Locked& dev) {
+            dev.resourceConfig().reset();
             dev.stop();
-            if (dev.connected()) {
-                const std::lock_guard<std::mutex> lock(serial_by_resource_mu());
-                serial_by_resource().erase(prev_resource_name);
-            }
         });
 
         // Drop any frame captured before this teardown. viam-server rebuilds the resource on a config
@@ -1303,11 +1250,6 @@ vsdk::Camera::properties Orbbec::get_properties() {
 vsdk::Camera::image_collection Orbbec::get_images(std::vector<std::string> filter_source_names, const vsdk::ProtoStruct& extra) {
     try {
         VIAM_RESOURCE_LOG(debug) << "[get_images] start";
-        std::string serial_number;
-        {
-            const std::lock_guard<std::mutex> lock(serial_number_mu_);
-            serial_number = serial_number_;
-        }
 
         if (!model_config_.has_value()) {
             throw std::runtime_error("[get_images] model configuration is not set");
@@ -1349,7 +1291,7 @@ vsdk::Camera::image_collection Orbbec::get_images(std::vector<std::string> filte
         vsdk::Camera::image_collection response;
         std::shared_ptr<ob::Frame> color = nullptr;
         std::shared_ptr<ob::Frame> depth = nullptr;
-        std::optional<DeviceFormat> const device_format_opt = configuredDeviceFormat(serial_number);
+        std::optional<DeviceFormat> const device_format_opt = configuredDeviceFormat(*device_);
 
         if (should_process_color) {
             color = fs->getFrame(OB_FRAME_COLOR);
@@ -1432,11 +1374,6 @@ vsdk::ProtoStruct Orbbec::do_command(const vsdk::ProtoStruct& command) {
     bool call_get_properties = false;
     try {
         constexpr char firmware_key[] = "update_firmware";
-        std::string serial_number;
-        {
-            const std::lock_guard<std::mutex> lock(serial_number_mu_);
-            serial_number = serial_number_;
-        }
         // note: under lock for the entire firmware update to ensure device can't be destructed.
         auto response = device_->withLock([&](Device::Locked& locked) -> std::optional<vsdk::ProtoStruct> {
             if (!locked.connected()) {
@@ -1575,11 +1512,6 @@ vsdk::ProtoStruct Orbbec::do_command(const vsdk::ProtoStruct& command) {
 vsdk::Camera::point_cloud Orbbec::get_point_cloud(std::string mime_type, const vsdk::ProtoStruct& extra) {
     try {
         VIAM_RESOURCE_LOG(debug) << "[get_point_cloud] start";
-        std::string serial_number;
-        {
-            const std::lock_guard<std::mutex> lock(serial_number_mu_);
-            serial_number = serial_number_;
-        }
 
         if (!model_config_.has_value()) {
             throw std::runtime_error("[get_point_cloud] model configuration is not set");
@@ -1595,7 +1527,7 @@ vsdk::Camera::point_cloud Orbbec::get_point_cloud(std::string mime_type, const v
         std::shared_ptr<ob::Frame> color = fs->getFrame(OB_FRAME_COLOR);
         std::shared_ptr<ob::Frame> depth = fs->getFrame(OB_FRAME_DEPTH);
 
-        std::optional<DeviceFormat> const device_format_opt = configuredDeviceFormat(serial_number);
+        std::optional<DeviceFormat> const device_format_opt = configuredDeviceFormat(*device_);
         validateColorFrame(*ctx_->playback(), color, device_format_opt, modelConfig);
         validateDepthFrame(*ctx_->playback(), depth, device_format_opt, modelConfig);
 
@@ -1774,24 +1706,18 @@ void DeviceRegistry::onDeviceChanged(const std::shared_ptr<ob::DeviceList>& remo
             std::shared_ptr<ob::DeviceInfo> info = dev->getDeviceInfo();
             printDeviceInfo(info);
             const std::shared_ptr<Device> device = attach(info->getSerialNumber(), dev);
-            {
-                std::lock_guard<std::mutex> lock(serial_by_resource_mu());
-                for (auto& [resource_name, serial_number] : serial_by_resource()) {
-                    if (serial_number == info->getSerialNumber()) {
-                        // Determine model configuration
-                        std::optional<OrbbecModelConfig> modelConfig = OrbbecModelConfig::forDevice(info->name());
-                        if (!modelConfig.has_value()) {
-                            VIAM_SDK_LOG(error) << "Failed to determine model configuration for device " << serial_number;
-                            continue;
-                        }
-                        device->withLock([&](Device::Locked& locked) {
-                            locked.configure(modelConfig.value());
-                            locked.start();
-                        });
-                        serial_by_resource()[resource_name] = serial_number;
-                    }
+            device->withLock([&](Device::Locked& locked) {
+                if (!locked.resourceConfig().has_value()) {
+                    return;
                 }
-            }
+                std::optional<OrbbecModelConfig> modelConfig = OrbbecModelConfig::forDevice(info->name());
+                if (!modelConfig.has_value()) {
+                    VIAM_SDK_LOG(error) << "Failed to determine model configuration for device " << device->serial();
+                    return;
+                }
+                locked.configure(modelConfig.value(), *locked.resourceConfig());
+                locked.start();
+            });
         }
     } catch (ob::Error& e) {
         VIAM_SDK_LOG(error) << "setDeviceChangedCallback\n"
@@ -1898,12 +1824,13 @@ void ModuleContext::start() {
 
     // Weak, because the ob::Context holding this callback is shared with the discovery service and
     // can outlive the registry.
-    ob_->setDeviceChangedCallback([weakDevices = std::weak_ptr<DeviceRegistry>(devices_)](
-                                      const std::shared_ptr<ob::DeviceList>& removedList, const std::shared_ptr<ob::DeviceList>& addedList) {
-        if (const std::shared_ptr<DeviceRegistry> devices = weakDevices.lock()) {
-            devices->onDeviceChanged(removedList, addedList);
-        }
-    });
+    ob_->setDeviceChangedCallback(
+        [weakDevices = std::weak_ptr<DeviceRegistry>(devices_)](const std::shared_ptr<ob::DeviceList>& removedList,
+                                                                const std::shared_ptr<ob::DeviceList>& addedList) {
+            if (const std::shared_ptr<DeviceRegistry> devices = weakDevices.lock()) {
+                devices->onDeviceChanged(removedList, addedList);
+            }
+        });
 
     // Enable network device enumeration for Ethernet cameras (like Gemini 335Le)
     try {
