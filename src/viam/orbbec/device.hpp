@@ -32,6 +32,12 @@ class Device {
 
     const std::string& serial() const;
 
+    /// The most recent frame set the camera delivered, or null if none has arrived since the
+    /// last clearFrame(). Does not take the lock that withLock holds.
+    std::shared_ptr<ob::FrameSet> latestFrame();
+
+    void clearFrame();
+
     /// Access to the camera's SDK state. Only exists inside withLock, so the mutex is always held.
     class Locked {
        public:
@@ -89,8 +95,14 @@ class Device {
         }
     };
 
+    void storeFrame(const std::shared_ptr<ob::FrameSet>& frameSet);
+
     const std::string serial_;
     const std::shared_ptr<Playback> playback_;
+    // Never held while taking mu_. The SDK's frame thread takes it, and stopping a pipeline under
+    // mu_ may wait for that thread.
+    std::mutex frame_mu_;
+    std::shared_ptr<ob::FrameSet> latest_frame_;
     std::mutex mu_;
     std::atomic<std::thread::id> owner_{};
     // Declared last so that it is destroyed first. Destroying it stops the pipeline, and until

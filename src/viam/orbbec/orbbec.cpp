@@ -98,16 +98,6 @@ std::unordered_map<std::string, std::string>& serial_by_resource() {
     return devices;
 }
 
-std::mutex& frame_set_by_serial_mu() {
-    static std::mutex mu;
-    return mu;
-}
-
-std::unordered_map<std::string, std::shared_ptr<ob::FrameSet>>& frame_set_by_serial() {
-    static std::unordered_map<std::string, std::shared_ptr<ob::FrameSet>> frame_sets;
-    return frame_sets;
-}
-
 std::mutex& config_by_serial_mu() {
     static std::mutex mu;
     return mu;
@@ -612,7 +602,8 @@ std::shared_ptr<ob::Config> createHwD2CAlignConfig(const std::shared_ptr<ob::Pip
 }
 
 // Stores the latest frame set for a device. Called from frameCallback on the Orbbec SDK's thread.
-void storeFrameSet(Playback& playback, const std::string& serialNumber, const std::shared_ptr<ob::FrameSet>& frameSet) {
+void Device::storeFrame(const std::shared_ptr<ob::FrameSet>& frameSet) {
+    Playback& playback = *playback_;
     if (frameSet->getCount() != 2) {
         std::cerr << "got non 2 frame count: " << frameSet->getCount() << "\n";
         return;
@@ -629,7 +620,7 @@ void storeFrameSet(Playback& playback, const std::string& serialNumber, const st
         return;
     }
 
-    std::lock_guard<std::mutex> lock(frame_set_by_serial_mu());
+    const std::lock_guard<std::mutex> lock(frame_mu_);
     if (playback.enabled()) {
         playback.anchorTimestamps(color);
     }
@@ -645,10 +636,9 @@ void storeFrameSet(Playback& playback, const std::string& serialNumber, const st
                   << "\n";
     }
 
-    auto it = frame_set_by_serial().find(serialNumber);
-    if (it != frame_set_by_serial().end()) {
-        std::shared_ptr<ob::Frame> prevColor = it->second->getFrame(OB_FRAME_COLOR);
-        std::shared_ptr<ob::Frame> prevDepth = it->second->getFrame(OB_FRAME_DEPTH);
+    if (latest_frame_ != nullptr) {
+        std::shared_ptr<ob::Frame> prevColor = latest_frame_->getFrame(OB_FRAME_COLOR);
+        std::shared_ptr<ob::Frame> prevDepth = latest_frame_->getFrame(OB_FRAME_DEPTH);
         if (prevColor != nullptr && prevDepth != nullptr) {
             diff = timeSinceFrameUs(playback.timestampUs(color), playback.timestampUs(prevColor));
             if (diff > maxFrameAgeUs) {
@@ -664,7 +654,17 @@ void storeFrameSet(Playback& playback, const std::string& serialNumber, const st
             }
         }
     }
-    frame_set_by_serial()[serialNumber] = frameSet;
+    latest_frame_ = frameSet;
+}
+
+std::shared_ptr<ob::FrameSet> Device::latestFrame() {
+    const std::lock_guard<std::mutex> lock(frame_mu_);
+    return latest_frame_;
+}
+
+void Device::clearFrame() {
+    const std::lock_guard<std::mutex> lock(frame_mu_);
+    latest_frame_.reset();
 }
 
 Device::Device(std::string serial, std::shared_ptr<Playback> playback) : serial_(std::move(serial)), playback_(std::move(playback)) {}
@@ -697,7 +697,7 @@ std::function<void(std::shared_ptr<ob::FrameSet>)> Device::Locked::frameCallback
     // Device by pointer is safe because the Device owns the pipeline that holds the callback.
     return [device = &device_](const std::shared_ptr<ob::FrameSet>& frameSet) {
         try {
-            storeFrameSet(*device->playback_, device->serial_, frameSet);
+            device->storeFrame(frameSet);
         } catch (const std::exception& e) {
             std::cerr << "frame callback failed: " << e.what() << "\n";
         } catch (...) {
@@ -1182,10 +1182,7 @@ Orbbec::~Orbbec() {
         // configuration: the staleness check then reports "no recent frame: check connection" rather
         // than the frames simply not having arrived yet (RSDK-11302). This has to run after stop(),
         // which stops the pipeline, so that no further frames can land after the erase.
-        {
-            const std::lock_guard<std::mutex> lock(frame_set_by_serial_mu());
-            frame_set_by_serial().erase(serial_number_);
-        }
+        device_->clearFrame();
 
         VIAM_RESOURCE_LOG(info) << "Orbbec destructor end " << serial_number_;
     } catch (const std::exception& e) {
@@ -1318,26 +1315,18 @@ vsdk::Camera::image_collection Orbbec::get_images(std::vector<std::string> filte
         const OrbbecModelConfig& modelConfig = *model_config_;
         checkFirmwareVersion(firmware_version_, modelConfig.min_firmware_version, modelConfig.viam_model_suffix);
 
-        std::shared_ptr<ob::FrameSet> fs = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(frame_set_by_serial_mu());
-            auto search = frame_set_by_serial().find(serial_number);
-            if (search == frame_set_by_serial().end()) {
-                std::string errorMsg = "no frame yet";
-                device_->withLock([&](Device::Locked& dev) {
-                    if (dev.connected()) {
-                        std::string usbWarning = buildUsbSpeedWarning(dev.ob()->device->getDeviceInfo());
-                        if (!usbWarning.empty()) {
-                            errorMsg += ": " + usbWarning;
-                        }
-                    }
-                });
-                throw std::runtime_error(errorMsg);
-            }
-            fs = search->second;
-        }
+        const std::shared_ptr<ob::FrameSet> fs = device_->latestFrame();
         if (fs == nullptr) {
-            throw std::runtime_error("no frameset");
+            std::string errorMsg = "no frame yet";
+            device_->withLock([&](Device::Locked& dev) {
+                if (dev.connected()) {
+                    std::string usbWarning = buildUsbSpeedWarning(dev.ob()->device->getDeviceInfo());
+                    if (!usbWarning.empty()) {
+                        errorMsg += ": " + usbWarning;
+                    }
+                }
+            });
+            throw std::runtime_error(errorMsg);
         }
 
         bool should_process_color = false;
@@ -1598,14 +1587,9 @@ vsdk::Camera::point_cloud Orbbec::get_point_cloud(std::string mime_type, const v
         const OrbbecModelConfig& modelConfig = *model_config_;
         checkFirmwareVersion(firmware_version_, modelConfig.min_firmware_version, modelConfig.viam_model_suffix);
 
-        std::shared_ptr<ob::FrameSet> fs = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(frame_set_by_serial_mu());
-            auto search = frame_set_by_serial().find(serial_number);
-            if (search == frame_set_by_serial().end()) {
-                throw std::invalid_argument("no frame yet");
-            }
-            fs = search->second;
+        const std::shared_ptr<ob::FrameSet> fs = device_->latestFrame();
+        if (fs == nullptr) {
+            throw std::invalid_argument("no frame yet");
         }
 
         std::shared_ptr<ob::Frame> color = fs->getFrame(OB_FRAME_COLOR);
