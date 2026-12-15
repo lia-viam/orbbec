@@ -3,6 +3,7 @@
 #include <viam/orbbec/constants.hpp>
 #include <viam/orbbec/device_properties.hpp>
 #include <viam/orbbec/model_config.hpp>
+#include <viam/orbbec/module_context.hpp>
 #include <viam/orbbec/ob_device.hpp>
 #include <viam/orbbec/resource_config.hpp>
 
@@ -20,7 +21,7 @@ namespace orbbec {
 
 class Orbbec final : public viam::sdk::Camera {
    public:
-    Orbbec(const viam::sdk::Dependencies& deps, const viam::sdk::ResourceConfig& cfg, std::shared_ptr<ob::Context> ctx);
+    Orbbec(const viam::sdk::Dependencies& deps, const viam::sdk::ResourceConfig& cfg, std::shared_ptr<ModuleContext> ctx);
     ~Orbbec();
     viam::sdk::ProtoStruct do_command(const viam::sdk::ProtoStruct& command) override;
     viam::sdk::ProtoStruct get_status() override;
@@ -35,7 +36,7 @@ class Orbbec final : public viam::sdk::Camera {
     static const viam::sdk::Model model_gemini_335le;
 
    private:
-    std::shared_ptr<ob::Context> ob_ctx_;
+    std::shared_ptr<ModuleContext> ctx_;
     std::string firmware_version_;
     std::mutex serial_number_mu_;
     std::string serial_number_;
@@ -50,8 +51,5 @@ class Orbbec final : public viam::sdk::Camera {
                                                               std::optional<DeviceFormat> deviceFormat,
                                                               const OrbbecModelConfig& modelConfig);
 };
-
-void startOrbbecSDK(ob::Context& ctx);
-void stopPlayback();
 
 }  // namespace orbbec
